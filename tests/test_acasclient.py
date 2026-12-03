@@ -5,6 +5,8 @@
 from functools import wraps
 import unittest
 from unittest import mock
+from requests.adapters import Retry
+from urllib3.exceptions import MaxRetryError
 from acasclient import acasclient
 from pathlib import Path
 import tempfile
@@ -3325,6 +3327,43 @@ class TestGetFileRetry(unittest.TestCase):
 
         self.assertEqual(self.client.session.get.call_count, 1)
         sleep.assert_not_called()
+
+    def test_adapter_exhausted_connection_error_is_not_retried(self, sleep):
+        # The session adapter raises this after its own connection retries
+        # are used up, so get_file must not start another round.
+        error = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/dataFiles/x", reason="connection refused"))
+        self.client.session.get.side_effect = error
+
+        with self.assertRaises(requests.exceptions.ConnectionError) as ctx:
+            self.client.get_file(self.FILE_PATH)
+
+        self.assertIs(ctx.exception, error)
+        self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_uses_client_retry_config(self, sleep):
+        cases = [
+            (Retry(total=0, backoff_factor=0), 1, []),
+            (Retry(total=3, backoff_factor=0.5), 3, [0.5, 1.0]),
+            # HTTPAdapter accepts an int for max_retries, so retry_config may be one
+            (2, 2, [0]),
+        ]
+        for retry_config, attempts, delays in cases:
+            with self.subTest(retry_config=repr(retry_config)):
+                self.client.retry_config = retry_config
+                self.client.session.get.reset_mock()
+                sleep.reset_mock()
+                self.client.session.get.side_effect = [
+                    self.truncated_body_error() for _ in range(attempts)]
+
+                with self.assertLogs(self.LOGGER_NAME, level="WARNING"), \
+                        self.assertRaises(requests.exceptions.ChunkedEncodingError):
+                    self.client.get_file(self.FILE_PATH)
+
+                self.assertEqual(self.client.session.get.call_count, attempts)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                                 delays)
 
     def test_parse_content_uses_downloaded_body(self, sleep):
         self.client.session.get.side_effect = [self.truncated_body_error(),

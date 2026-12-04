@@ -7,9 +7,17 @@ import logging
 import os
 import configparser
 import json
+import time
 from pathlib import Path
 from pathlib import PurePath
 from requests.adapters import HTTPAdapter, Retry
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ConnectionError as RequestsConnectionError,
+    SSLError,
+    Timeout,
+)
+from urllib3.exceptions import MaxRetryError
 import re
 import base64
 import hashlib
@@ -58,6 +66,16 @@ DEFAULT_IDEMPOTENT_POST_RETRY_CONFIG = Retry(
     status_forcelist=DEFAULT_HTTP_STATUSES_TO_RETRY,
     allowed_methods=['DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'TRACE', 'POST']
 )
+
+# Network errors that get_file retries. The HTTPAdapter Retry above only covers
+# the connection and the response status. The response body is read after the
+# adapter returns, so a connection that drops during the body download
+# (ChunkedEncodingError / IncompleteRead, or a ConnectionError for a read
+# timeout) is not retried by the adapter. SSLError is a ConnectionError
+# subclass but is permanent, so get_file does not retry it. A ConnectionError
+# that wraps a urllib3 MaxRetryError means the adapter already used its own
+# retry budget on the connection, so get_file does not retry it either.
+GET_FILE_RETRY_EXCEPTIONS = (ChunkedEncodingError, RequestsConnectionError, Timeout)
 
 def isBase64(s):
     """Checks if a string is base64 encoded.
@@ -342,6 +360,8 @@ class client():
         self.username = creds['username']
         self.password = creds['password']
         self.url = creds['url']
+        self.enable_retries = enable_retries
+        self.retry_config = retry_config
         self.session = requests.Session()
         if enable_retries:
             self._apply_retry_strategy_to_session(self.session, retry_config or DEFAULT_RETRY_CONFIG)
@@ -965,16 +985,28 @@ class client():
             name (str): Name of the file
             content (str): Content of the file
             parsed_content (depends): Parsed content of the file
+
+        Retries:
+            The download is tried again if the body is truncated or the
+            connection fails while it downloads (``ChunkedEncodingError``,
+            ``ConnectionError``, ``Timeout``). The number of attempts and the
+            backoff come from the client's retry config (by default
+            ``DEFAULT_RETRIES_TOTAL`` attempts, waiting
+            ``DEFAULT_RETRY_BACKOFF_FACTOR * 2 ** (attempt - 1)`` seconds).
+            Each retry logs a warning. After the last attempt, the original
+            exception is raised. Connection failures that the session's
+            retry adapter already gave up on, HTTP error statuses and
+            ``SSLError`` are raised at once. A client created with
+            ``enable_retries=False`` makes a single attempt.
         """
-        resp = self.session.get("{}{}".format(self.url, file_path))
-        resp.raise_for_status()
+        resp, content = self._get_with_body_retry(file_path)
         name = PurePath(Path(file_path)).name
         return_dict = {
             'content-type': resp.headers.get('content-type', None),
             'content-length': resp.headers.get('content-length', None),
             'last-modified': resp.headers.get('Last-modified', None),
             'name': name,
-            'content': resp.content}
+            'content': content}
 
         # Get file extension
         file_extension = PurePath(Path(file_path)).suffix
@@ -984,7 +1016,7 @@ class client():
                 # This function returns None if the file extension is not
                 # recognized
                 return_dict['parsed_content'] = parse_file(
-                    resp.content, file_extension)
+                    content, file_extension)
             except Exception as e:
                 # In case there is an error parsing the file, just return the
                 # None
@@ -992,6 +1024,65 @@ class client():
                 return_dict['parsed_content'] = None
 
         return return_dict
+
+    def _get_with_body_retry(self, file_path):
+        """GET ``self.url + file_path`` and read the whole body, retrying
+        transient network failures (see ``get_file``).
+
+        Returns:
+            tuple: (response, body bytes)
+        """
+        url = "{}{}".format(self.url, file_path)
+        max_attempts, backoff_factor = self._get_file_retry_settings()
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = self.session.get(url)
+                resp.raise_for_status()
+                # Without stream=True the body is already read by get(); the
+                # access stays inside the try so a lazy read is also covered.
+                content = resp.content
+                return resp, content
+            except SSLError:
+                # Certificate/TLS problems do not fix themselves.
+                raise
+            except GET_FILE_RETRY_EXCEPTIONS as e:
+                if any(isinstance(arg, MaxRetryError) for arg in e.args):
+                    # The session adapter already retried the connection and
+                    # gave up. Retrying here would multiply its attempts.
+                    raise
+                if attempt >= max_attempts:
+                    logger.error(
+                        "get_file %s failed after %d attempts: %s: %s",
+                        file_path, attempt, type(e).__name__, e)
+                    raise
+                delay = backoff_factor * 2 ** (attempt - 1)
+                logger.warning(
+                    "get_file %s failed on attempt %d/%d (%s: %s); "
+                    "retrying in %ss",
+                    file_path, attempt, max_attempts, type(e).__name__, e,
+                    delay)
+                time.sleep(delay)
+
+    def _get_file_retry_settings(self):
+        """Return (max attempts, backoff factor) for ``get_file``.
+
+        Uses the same Retry config as the session adapter: the
+        ``retry_config`` passed to the client, or ``DEFAULT_RETRY_CONFIG``
+        (``DEFAULT_RETRIES_TOTAL`` / ``DEFAULT_RETRY_BACKOFF_FACTOR``).
+        A client created with ``enable_retries=False``, or a config with
+        ``total`` of 0 or False, makes a single attempt.
+        """
+        if not getattr(self, 'enable_retries', True):
+            return 1, 0
+        # HTTPAdapter also accepts an int for max_retries; normalize the same way.
+        config = Retry.from_int(
+            getattr(self, 'retry_config', None) or DEFAULT_RETRY_CONFIG)
+        total = config.total
+        if total is False:
+            return 1, 0
+        if total is None:
+            total = DEFAULT_RETRIES_TOTAL
+        return max(1, total), config.backoff_factor
 
     def protocol_search(self, search_term):
         """Search for protocols by search term

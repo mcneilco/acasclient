@@ -4,6 +4,9 @@
 
 from functools import wraps
 import unittest
+from unittest import mock
+from requests.adapters import Retry
+from urllib3.exceptions import MaxRetryError
 from acasclient import acasclient
 from pathlib import Path
 import tempfile
@@ -3201,6 +3204,178 @@ class TestAcasclient(BaseAcasClientTest):
         )
         self.assertEqual(set(result_codes(with_access_results)), expected_codes)
 
+
+@mock.patch("acasclient.acasclient.time.sleep")
+class TestGetFileRetry(unittest.TestCase):
+    """get_file retries transient network failures during the download.
+
+    The session is mocked, so these tests do not need a running ACAS server
+    (unlike BaseAcasClientTest, which logs in during setUpClass).
+    """
+
+    FILE_PATH = "/dataFiles/experiments/EXPT-00000001/source.csv"
+    LOGGER_NAME = "acasclient.acasclient"
+
+    def setUp(self):
+        # Build a client without calling __init__, which logs in to a server
+        self.client = acasclient.client.__new__(acasclient.client)
+        self.client.url = "https://acas.example.test"
+        self.client.session = mock.MagicMock()
+
+    def ok_response(self, body=b"a,b\n1,2\n"):
+        resp = mock.MagicMock()
+        resp.content = body
+        resp.headers = {"content-type": "text/csv",
+                        "content-length": str(len(body))}
+        resp.raise_for_status.return_value = None
+        return resp
+
+    def truncated_body_error(self):
+        return requests.exceptions.ChunkedEncodingError(
+            "Connection broken: IncompleteRead(11591 bytes read, "
+            "14423973 more expected)")
+
+    def test_body_fails_once_then_succeeds(self, sleep):
+        self.client.session.get.side_effect = [self.truncated_body_error(),
+                                               self.ok_response(b"hello")]
+
+        with self.assertLogs(self.LOGGER_NAME, level="WARNING") as logs:
+            result = self.client.get_file(self.FILE_PATH, parse_content=False)
+
+        self.assertEqual(result["content"], b"hello")
+        self.assertEqual(result["name"], "source.csv")
+        self.assertEqual(self.client.session.get.call_count, 2)
+        self.client.session.get.assert_called_with(
+            "https://acas.example.test" + self.FILE_PATH)
+        sleep.assert_called_once_with(acasclient.DEFAULT_RETRY_BACKOFF_FACTOR)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(self.FILE_PATH, logs.output[0])
+        self.assertIn("attempt 1/{}".format(acasclient.DEFAULT_RETRIES_TOTAL),
+                      logs.output[0])
+
+    def test_body_always_fails_raises_original_exception(self, sleep):
+        total = acasclient.DEFAULT_RETRIES_TOTAL
+        errors = [self.truncated_body_error() for _ in range(total)]
+        self.client.session.get.side_effect = errors
+
+        with self.assertLogs(self.LOGGER_NAME, level="WARNING") as logs:
+            with self.assertRaises(requests.exceptions.ChunkedEncodingError) as ctx:
+                self.client.get_file(self.FILE_PATH)
+
+        self.assertIs(ctx.exception, errors[-1])
+        self.assertEqual(self.client.session.get.call_count, total)
+        self.assertEqual(
+            [c.args[0] for c in sleep.call_args_list],
+            [acasclient.DEFAULT_RETRY_BACKOFF_FACTOR * 2 ** i
+             for i in range(total - 1)])
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        self.assertEqual(len(warnings), total - 1)
+        for attempt, record in enumerate(warnings, start=1):
+            self.assertIn(self.FILE_PATH, record.getMessage())
+            self.assertIn("attempt {}/{}".format(attempt, total),
+                          record.getMessage())
+
+    def test_connection_error_and_timeout_are_retried(self, sleep):
+        for error in (requests.exceptions.ConnectionError("reset by peer"),
+                      requests.exceptions.ReadTimeout("read timed out")):
+            with self.subTest(error=type(error).__name__):
+                self.client.session.get.reset_mock()
+                self.client.session.get.side_effect = [error, self.ok_response()]
+
+                with self.assertLogs(self.LOGGER_NAME, level="WARNING"):
+                    self.client.get_file(self.FILE_PATH, parse_content=False)
+
+                self.assertEqual(self.client.session.get.call_count, 2)
+
+    def test_http_and_ssl_errors_are_not_retried(self, sleep):
+        not_found = self.ok_response()
+        not_found.raise_for_status.side_effect = requests.HTTPError("404")
+        cases = [
+            (requests.HTTPError, [not_found]),
+            (requests.exceptions.SSLError,
+             requests.exceptions.SSLError("certificate verify failed")),
+        ]
+        for expected, side_effect in cases:
+            with self.subTest(error=expected.__name__):
+                self.client.session.get.reset_mock()
+                self.client.session.get.side_effect = side_effect
+
+                with self.assertRaises(expected):
+                    self.client.get_file(self.FILE_PATH)
+
+                self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_success_on_first_try_does_not_sleep_or_warn(self, sleep):
+        self.client.session.get.return_value = self.ok_response()
+
+        with mock.patch.object(acasclient.logger, "warning") as warning:
+            result = self.client.get_file(self.FILE_PATH, parse_content=False)
+
+        warning.assert_not_called()
+        sleep.assert_not_called()
+        self.assertEqual(result["content"], b"a,b\n1,2\n")
+        self.assertEqual(self.client.session.get.call_count, 1)
+
+    def test_retries_disabled_makes_single_attempt(self, sleep):
+        self.client.enable_retries = False
+        self.client.session.get.side_effect = self.truncated_body_error()
+
+        with self.assertLogs(self.LOGGER_NAME, level="ERROR"), \
+                self.assertRaises(requests.exceptions.ChunkedEncodingError):
+            self.client.get_file(self.FILE_PATH)
+
+        self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_adapter_exhausted_connection_error_is_not_retried(self, sleep):
+        # The session adapter raises this after its own connection retries
+        # are used up, so get_file must not start another round.
+        error = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/dataFiles/x", reason="connection refused"))
+        self.client.session.get.side_effect = error
+
+        with self.assertRaises(requests.exceptions.ConnectionError) as ctx:
+            self.client.get_file(self.FILE_PATH)
+
+        self.assertIs(ctx.exception, error)
+        self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_uses_client_retry_config(self, sleep):
+        cases = [
+            (Retry(total=0, backoff_factor=0), 1, []),
+            (Retry(total=3, backoff_factor=0.5), 3, [0.5, 1.0]),
+            # HTTPAdapter accepts an int for max_retries, so retry_config may be one
+            (2, 2, [0]),
+        ]
+        for retry_config, attempts, delays in cases:
+            with self.subTest(retry_config=repr(retry_config)):
+                self.client.retry_config = retry_config
+                self.client.session.get.reset_mock()
+                sleep.reset_mock()
+                self.client.session.get.side_effect = [
+                    self.truncated_body_error() for _ in range(attempts)]
+
+                with self.assertLogs(self.LOGGER_NAME, level="WARNING"), \
+                        self.assertRaises(requests.exceptions.ChunkedEncodingError):
+                    self.client.get_file(self.FILE_PATH)
+
+                self.assertEqual(self.client.session.get.call_count, attempts)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                                 delays)
+
+    def test_parse_content_uses_downloaded_body(self, sleep):
+        self.client.session.get.side_effect = [self.truncated_body_error(),
+                                               self.ok_response(b"body")]
+
+        with mock.patch("acasclient.acasclient.parse_file",
+                        return_value="parsed") as parse_file, \
+                self.assertLogs(self.LOGGER_NAME, level="WARNING"):
+            result = self.client.get_file(self.FILE_PATH)
+
+        parse_file.assert_called_once_with(b"body", ".csv")
+        self.assertEqual(result["parsed_content"], "parsed")
 
 
 def get_basic_experiment_load_file(tempdir, project_code=None, corp_name=None, file_name=None, scientist=None, protocol_name=None, experiment_name=None):

@@ -49,6 +49,6 @@ setup(
     test_suite='tests',
     tests_require=test_requirements,
     url='https://github.com/mcneilco/acasclient',
-    version='2026.3.0',
+    version='2026.3.1',
     zip_safe=False,
 )

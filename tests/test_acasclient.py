@@ -1456,6 +1456,22 @@ class TestAcasclient(BaseAcasClientTest):
         self.assertEqual('output.sdf', out_file_path.name)
 
     @requires_basic_cmpd_reg_load
+    def test_012a_export_lot_to_sdf(self):
+        """Test export of a single lot to SDF via /cmpdReg/export/corpName."""
+        sdf_file = self.client.export_lot_to_sdf("CMPD-0000001-001")
+        self.assertEqual('CMPD-0000001-001.sdf', sdf_file['name'])
+        self.assertIn('CMPD-0000001-001.sdf', sdf_file['content-disposition'])
+        content = sdf_file['content'].decode('utf-8')
+        self.assertIn('<Parent Corp Name>\nCMPD-0000001', content)
+        self.assertIn('<Lot Corp Name>\nCMPD-0000001-001', content)
+        self.assertIn(f'<Project>\n{self.global_project_code}', content)
+        self.assertTrue(content.rstrip().endswith('$$$$'))
+        # Content length from the service must match what was received
+        if sdf_file['content-length'] is not None:
+            self.assertEqual(int(sdf_file['content-length']),
+                             len(sdf_file['content']))
+
+    @requires_basic_cmpd_reg_load
     def test_013_experiment_loader_request(self):
         """Test experiment loader request."""
         data_file_to_upload = Path(__file__).\

@@ -949,6 +949,41 @@ class client():
                                             'reportFilePath'])
         return search_results_file
 
+    def export_lot_to_sdf(self, lot_corp_name):
+        """Get an SDF file object for a single lot
+
+        Calls the ACAS ``/cmpdReg/export/corpName/<lot>`` route, which is the
+        route behind the export button on a lot in the compound registration
+        single loader.  The SDF contains the lot and parent attributes (see
+        :func:`get_sdf_file_for_lots` for the list of SDF attributes).
+
+        Args:
+            lot_corp_name (str): Corp name of the lot to export
+        Returns:
+            ACAS file dict object with sdf content
+
+        Output object structure:
+
+        .. code-block:: python
+
+            {'content-type': 'application/octet-stream',
+            'content-length': '1642',
+            'content-disposition': 'inline;filename="CMPD-0000001-001.sdf"',
+            'name': 'CMPD-0000001-001.sdf',
+            'content': b'SDFILE CONTENT'}
+
+        """
+        resp = self.session.get("{}/cmpdReg/export/corpName/{}".format(
+            self.url, quote_path_segment(lot_corp_name)))
+        resp.raise_for_status()
+        return {
+            'content-type': resp.headers.get('content-type', None),
+            'content-length': resp.headers.get('content-length', None),
+            'content-disposition': resp.headers.get('content-disposition',
+                                                    None),
+            'name': "{}.sdf".format(lot_corp_name),
+            'content': resp.content}
+
     def write_sdf_file_for_lots(self, lots, dir_or_file_path):
         """Get and write an SDF from lot corp name array
 

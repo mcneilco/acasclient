@@ -4,6 +4,9 @@
 
 from functools import wraps
 import unittest
+from unittest import mock
+from requests.adapters import Retry
+from urllib3.exceptions import MaxRetryError
 from acasclient import acasclient
 from pathlib import Path
 import tempfile
@@ -1420,7 +1423,7 @@ class TestAcasclient(BaseAcasClientTest):
             export_cmpd_search_results(search_results)
         self.assertIn('reportFilePath', search_results_export)
         self.assertIn('summary', search_results_export)
-        self.assertEquals(search_results_export['summary'], "Successfully exported 1 lots.")
+        self.assertEqual(search_results_export['summary'], "Successfully exported 1 lots.")
         search_results_export = self.client.\
             get_file(search_results_export['reportFilePath'])
 
@@ -1686,7 +1689,7 @@ class TestAcasclient(BaseAcasClientTest):
         bulk_load_files = self.client.get_cmpdreg_bulk_load_files()
         this_blf = [blf for blf in bulk_load_files if blf["id"] == registration_result["id"]][0]
         self.assertIn('originalFileName', this_blf)
-        self.assertEquals(this_blf['originalFileName'], sd_filename)
+        self.assertEqual(this_blf['originalFileName'], sd_filename)
 
         # purge the bulk load file
         results = self.client.\
@@ -1696,7 +1699,7 @@ class TestAcasclient(BaseAcasClientTest):
         self.assertIn('success', results)
         self.assertTrue(results['success'])
         self.assertIn('originalFileName', results)
-        self.assertEquals(results['originalFileName'], sd_filename)
+        self.assertEqual(results['originalFileName'], sd_filename)
 
     @requires_basic_experiment_load
     def test_025_delete_experiment(self, experiment):
@@ -1995,7 +1998,7 @@ class TestAcasclient(BaseAcasClientTest):
         # Should return more than 0 lots
         all_lots_for_project = self.client.get_all_lots([all_lots[0]['project']])
         self.assertGreater(len(all_lots_for_project), 0)
-        self.assertEquals(all_lots_for_project[0]['project'], all_lots[0]['project'])
+        self.assertEqual(all_lots_for_project[0]['project'], all_lots[0]['project'])
 
         # Should return 0 lots
         all_lots_for_project = self.client.get_all_lots(['FAKEPROJECT'])
@@ -3009,14 +3012,23 @@ class TestAcasclient(BaseAcasClientTest):
     @requires_basic_cmpd_reg_load
     def test_057_get_protocol_expt_special_characters_in_names(self):
         """Test getting protocols and experiments with special characters in their names."""
-        protocol_name = "test/protocol.name !@#$%^&*(special/chars)"
-        experiment_name = "test/experiment.name !@#$%^&*(special/chars)"
+        # Define special characters to test - each character unique to avoid redundant searches
+        special_chars = "/. !@#[]%$^&*()"
+        protocol_name = f"test_protocol{special_chars}name"
+        experiment_name = f"test_experiment{special_chars}name"
         file_to_upload = get_basic_experiment_load_file(self.tempdir, protocol_name=protocol_name, experiment_name=experiment_name)
         response = self.client.\
             experiment_loader(file_to_upload, "bob", False)
+        expt_code = response['results']['experimentCode']
+        protocol_code = self.client.get_experiment_by_code(expt_code)['protocol']['codeName']
         # Search for the protocol by name
         res = self.client.protocol_search(protocol_name)
         self.assertEqual(len(res), 1)
+        # Search for the protocol by each special character
+        for char in special_chars:
+            res = self.client.protocol_search(char)
+            match = [x for x in res if x['codeName'] == protocol_code]
+            self.assertEqual(len(match), 1, f"Expected to find protocol when searching with special char, but failed with '{char}'")
         # Get the protocol by name
         res = self.client.get_protocols_by_label(protocol_name)
         self.assertEqual(len(res), 1)
@@ -3025,6 +3037,12 @@ class TestAcasclient(BaseAcasClientTest):
         # Filter out the ignored = True experiments
         res = [x for x in res if x['ignored'] is False]
         self.assertEqual(len(res), 1)
+        # Search for the experiment by each special character
+        for char in special_chars:
+            res = self.client.experiment_search(char)
+            res = [x for x in res if x['ignored'] is False]
+            match = [x for x in res if x['codeName'] == expt_code]
+            self.assertEqual(len(match), 1, f"Expected to find experiment when searching with special char, but failed with '{char}'")
         # Get the experiment by name
         expt = self.client.get_experiment_by_name(experiment_name)
         res = [x for x in res if x['ignored'] is False]
@@ -3186,6 +3204,178 @@ class TestAcasclient(BaseAcasClientTest):
         )
         self.assertEqual(set(result_codes(with_access_results)), expected_codes)
 
+
+@mock.patch("acasclient.acasclient.time.sleep")
+class TestGetFileRetry(unittest.TestCase):
+    """get_file retries transient network failures during the download.
+
+    The session is mocked, so these tests do not need a running ACAS server
+    (unlike BaseAcasClientTest, which logs in during setUpClass).
+    """
+
+    FILE_PATH = "/dataFiles/experiments/EXPT-00000001/source.csv"
+    LOGGER_NAME = "acasclient.acasclient"
+
+    def setUp(self):
+        # Build a client without calling __init__, which logs in to a server
+        self.client = acasclient.client.__new__(acasclient.client)
+        self.client.url = "https://acas.example.test"
+        self.client.session = mock.MagicMock()
+
+    def ok_response(self, body=b"a,b\n1,2\n"):
+        resp = mock.MagicMock()
+        resp.content = body
+        resp.headers = {"content-type": "text/csv",
+                        "content-length": str(len(body))}
+        resp.raise_for_status.return_value = None
+        return resp
+
+    def truncated_body_error(self):
+        return requests.exceptions.ChunkedEncodingError(
+            "Connection broken: IncompleteRead(11591 bytes read, "
+            "14423973 more expected)")
+
+    def test_body_fails_once_then_succeeds(self, sleep):
+        self.client.session.get.side_effect = [self.truncated_body_error(),
+                                               self.ok_response(b"hello")]
+
+        with self.assertLogs(self.LOGGER_NAME, level="WARNING") as logs:
+            result = self.client.get_file(self.FILE_PATH, parse_content=False)
+
+        self.assertEqual(result["content"], b"hello")
+        self.assertEqual(result["name"], "source.csv")
+        self.assertEqual(self.client.session.get.call_count, 2)
+        self.client.session.get.assert_called_with(
+            "https://acas.example.test" + self.FILE_PATH)
+        sleep.assert_called_once_with(acasclient.DEFAULT_RETRY_BACKOFF_FACTOR)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(self.FILE_PATH, logs.output[0])
+        self.assertIn("attempt 1/{}".format(acasclient.DEFAULT_RETRIES_TOTAL),
+                      logs.output[0])
+
+    def test_body_always_fails_raises_original_exception(self, sleep):
+        total = acasclient.DEFAULT_RETRIES_TOTAL
+        errors = [self.truncated_body_error() for _ in range(total)]
+        self.client.session.get.side_effect = errors
+
+        with self.assertLogs(self.LOGGER_NAME, level="WARNING") as logs:
+            with self.assertRaises(requests.exceptions.ChunkedEncodingError) as ctx:
+                self.client.get_file(self.FILE_PATH)
+
+        self.assertIs(ctx.exception, errors[-1])
+        self.assertEqual(self.client.session.get.call_count, total)
+        self.assertEqual(
+            [c.args[0] for c in sleep.call_args_list],
+            [acasclient.DEFAULT_RETRY_BACKOFF_FACTOR * 2 ** i
+             for i in range(total - 1)])
+        warnings = [r for r in logs.records if r.levelname == "WARNING"]
+        self.assertEqual(len(warnings), total - 1)
+        for attempt, record in enumerate(warnings, start=1):
+            self.assertIn(self.FILE_PATH, record.getMessage())
+            self.assertIn("attempt {}/{}".format(attempt, total),
+                          record.getMessage())
+
+    def test_connection_error_and_timeout_are_retried(self, sleep):
+        for error in (requests.exceptions.ConnectionError("reset by peer"),
+                      requests.exceptions.ReadTimeout("read timed out")):
+            with self.subTest(error=type(error).__name__):
+                self.client.session.get.reset_mock()
+                self.client.session.get.side_effect = [error, self.ok_response()]
+
+                with self.assertLogs(self.LOGGER_NAME, level="WARNING"):
+                    self.client.get_file(self.FILE_PATH, parse_content=False)
+
+                self.assertEqual(self.client.session.get.call_count, 2)
+
+    def test_http_and_ssl_errors_are_not_retried(self, sleep):
+        not_found = self.ok_response()
+        not_found.raise_for_status.side_effect = requests.HTTPError("404")
+        cases = [
+            (requests.HTTPError, [not_found]),
+            (requests.exceptions.SSLError,
+             requests.exceptions.SSLError("certificate verify failed")),
+        ]
+        for expected, side_effect in cases:
+            with self.subTest(error=expected.__name__):
+                self.client.session.get.reset_mock()
+                self.client.session.get.side_effect = side_effect
+
+                with self.assertRaises(expected):
+                    self.client.get_file(self.FILE_PATH)
+
+                self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_success_on_first_try_does_not_sleep_or_warn(self, sleep):
+        self.client.session.get.return_value = self.ok_response()
+
+        with mock.patch.object(acasclient.logger, "warning") as warning:
+            result = self.client.get_file(self.FILE_PATH, parse_content=False)
+
+        warning.assert_not_called()
+        sleep.assert_not_called()
+        self.assertEqual(result["content"], b"a,b\n1,2\n")
+        self.assertEqual(self.client.session.get.call_count, 1)
+
+    def test_retries_disabled_makes_single_attempt(self, sleep):
+        self.client.enable_retries = False
+        self.client.session.get.side_effect = self.truncated_body_error()
+
+        with self.assertLogs(self.LOGGER_NAME, level="ERROR"), \
+                self.assertRaises(requests.exceptions.ChunkedEncodingError):
+            self.client.get_file(self.FILE_PATH)
+
+        self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_adapter_exhausted_connection_error_is_not_retried(self, sleep):
+        # The session adapter raises this after its own connection retries
+        # are used up, so get_file must not start another round.
+        error = requests.exceptions.ConnectionError(
+            MaxRetryError(None, "/dataFiles/x", reason="connection refused"))
+        self.client.session.get.side_effect = error
+
+        with self.assertRaises(requests.exceptions.ConnectionError) as ctx:
+            self.client.get_file(self.FILE_PATH)
+
+        self.assertIs(ctx.exception, error)
+        self.assertEqual(self.client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_uses_client_retry_config(self, sleep):
+        cases = [
+            (Retry(total=0, backoff_factor=0), 1, []),
+            (Retry(total=3, backoff_factor=0.5), 3, [0.5, 1.0]),
+            # HTTPAdapter accepts an int for max_retries, so retry_config may be one
+            (2, 2, [0]),
+        ]
+        for retry_config, attempts, delays in cases:
+            with self.subTest(retry_config=repr(retry_config)):
+                self.client.retry_config = retry_config
+                self.client.session.get.reset_mock()
+                sleep.reset_mock()
+                self.client.session.get.side_effect = [
+                    self.truncated_body_error() for _ in range(attempts)]
+
+                with self.assertLogs(self.LOGGER_NAME, level="WARNING"), \
+                        self.assertRaises(requests.exceptions.ChunkedEncodingError):
+                    self.client.get_file(self.FILE_PATH)
+
+                self.assertEqual(self.client.session.get.call_count, attempts)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],
+                                 delays)
+
+    def test_parse_content_uses_downloaded_body(self, sleep):
+        self.client.session.get.side_effect = [self.truncated_body_error(),
+                                               self.ok_response(b"body")]
+
+        with mock.patch("acasclient.acasclient.parse_file",
+                        return_value="parsed") as parse_file, \
+                self.assertLogs(self.LOGGER_NAME, level="WARNING"):
+            result = self.client.get_file(self.FILE_PATH)
+
+        parse_file.assert_called_once_with(b"body", ".csv")
+        self.assertEqual(result["parsed_content"], "parsed")
 
 
 def get_basic_experiment_load_file(tempdir, project_code=None, corp_name=None, file_name=None, scientist=None, protocol_name=None, experiment_name=None):
@@ -3943,7 +4133,7 @@ class TestCmpdReg(BaseAcasClientTest):
         # Get aliases
         aliases = self.client.get_parent_aliases(corp_name)
         self.assertEqual(len(aliases), 1)
-        self.assertEquals(aliases[0], alias_1)
+        self.assertEqual(aliases[0], alias_1)
 
         # Get parent alias kinds
         alias_type, alias_kind = self.get_first_parent_alias_type_kind()
@@ -3967,7 +4157,7 @@ class TestCmpdReg(BaseAcasClientTest):
         self.client.set_parent_aliases(corp_name, [test_alias])
         aliases = self.client.get_parent_aliases(corp_name)
         self.assertEqual(len(aliases), 1)
-        self.assertEquals(aliases[0], test_alias)
+        self.assertEqual(aliases[0], test_alias)
     
     @requires_absent_basic_cmpd_reg_load
     def test_008_register_second_lots(self):
@@ -4067,22 +4257,22 @@ class TestCmpdReg(BaseAcasClientTest):
             validation_status, validation_resp = self.client.edit_parent(parent, dry_run=True)
             # Confirm validation response mentions the lot
             self.assertTrue(validation_status)
-            self.assertEquals(len(validation_resp), 1)
-            self.assertEquals(validation_resp[0]['code'], 'CMPD-0000001-001')
-            self.assertEquals(validation_resp[0]['name'], 'CMPD-0000001-001')
+            self.assertEqual(len(validation_resp), 1)
+            self.assertEqual(validation_resp[0]['code'], 'CMPD-0000001-001')
+            self.assertEqual(validation_resp[0]['name'], 'CMPD-0000001-001')
             # TODO Get this working reliably and uncomment it
             # Commit the edit
             edit_status, edit_resp = self.client.edit_parent(parent, dry_run=False)
             # Confirm edit response mentions the lot
             self.assertTrue(edit_status)
-            self.assertEquals(len(edit_resp), 1)
-            self.assertEquals(edit_resp[0]['code'], 'CMPD-0000001-001')
-            self.assertEquals(edit_resp[0]['name'], 'CMPD-0000001-001')
+            self.assertEqual(len(edit_resp), 1)
+            self.assertEqual(edit_resp[0]['code'], 'CMPD-0000001-001')
+            self.assertEqual(edit_resp[0]['name'], 'CMPD-0000001-001')
             # Get the parent again and check out changes were made
             meta_lot = self.client.get_meta_lot('CMPD-0000001-001')
             parent = meta_lot['lot']['parent']
-            self.assertEquals(parent['stereoComment'], TEST_STEREO_COMMENT)
-            self.assertEquals(parent['stereoCategory']['code'], TEST_STEREO_CAT_CODE)
+            self.assertEqual(parent['stereoComment'], TEST_STEREO_COMMENT)
+            self.assertEqual(parent['stereoCategory']['code'], TEST_STEREO_CAT_CODE)
             # Confirm a non-admin cannot attempt a dry run edit
             # with self.assertRaises(requests.HTTPError) as context:
             #     cmpdreg_user.edit_parent(parent, dry_run=True)
@@ -4101,8 +4291,8 @@ class TestCmpdReg(BaseAcasClientTest):
             # Confirm attributes are back to as they were before
             meta_lot = self.client.get_meta_lot('CMPD-0000001-001')
             parent = meta_lot['lot']['parent']
-            self.assertEquals(parent['stereoComment'], ORIG_STEREO_COMMENT)
-            self.assertEquals(parent['stereoCategory']['code'], ORIG_STEREO_CAT_CODE)
+            self.assertEqual(parent['stereoComment'], ORIG_STEREO_COMMENT)
+            self.assertEqual(parent['stereoCategory']['code'], ORIG_STEREO_CAT_CODE)
             # Edit structure to match parent 2
             # This should result in a duplicate, and thus be blocked
             parent['molStructure'] = CMPD_2_STRUCTURE
@@ -4110,15 +4300,15 @@ class TestCmpdReg(BaseAcasClientTest):
             validation_status, validation_resp = self.client.edit_parent(parent, dry_run=True)
             self.assertFalse(validation_status)
             self.assertFalse(validation_resp['parentUnique'])
-            self.assertEquals(len(validation_resp['dupeParents']), 1)
-            self.assertEquals(validation_resp['dupeParents'][0]['corpName'], 'CMPD-0000002')
+            self.assertEqual(len(validation_resp['dupeParents']), 1)
+            self.assertEqual(validation_resp['dupeParents'][0]['corpName'], 'CMPD-0000002')
             # Attempt non-dryrun (should fail)
             edit_status, edit_resp = self.client.edit_parent(parent, dry_run=False)
             self.assertFalse(edit_status)
             self.assertFalse(edit_status)
             self.assertFalse(edit_resp['parentUnique'])
-            self.assertEquals(len(edit_resp['dupeParents']), 1)
-            self.assertEquals(edit_resp['dupeParents'][0]['corpName'], 'CMPD-0000002')
+            self.assertEqual(len(edit_resp['dupeParents']), 1)
+            self.assertEqual(edit_resp['dupeParents'][0]['corpName'], 'CMPD-0000002')
         finally:
             # Prevent interaction with other tests.
             self.delete_all_cmpd_reg_bulk_load_files()
@@ -4179,14 +4369,14 @@ class TestCmpdReg(BaseAcasClientTest):
         # CMPD-0000010 should have one alias
         meta_lot = self.client.get_meta_lot('CMPD-0000010-001')
         parent = meta_lot["lot"]["saltForm"]["parent"]
-        self.assertEquals(1, len(parent['parentAliases']))
+        self.assertEqual(1, len(parent['parentAliases']))
         # CMPD-0000011 and CMPD-0000012 should have zero aliases
         meta_lot = self.client.get_meta_lot('CMPD-0000011-001')
         parent = meta_lot["lot"]["saltForm"]["parent"]
-        self.assertEquals(0, len(parent['parentAliases']))
+        self.assertEqual(0, len(parent['parentAliases']))
         meta_lot = self.client.get_meta_lot('CMPD-0000012-001')
         parent = meta_lot["lot"]["saltForm"]["parent"]
-        self.assertEquals(0, len(parent['parentAliases']))
+        self.assertEqual(0, len(parent['parentAliases']))
     
     @requires_absent_basic_cmpd_reg_load
     def test_011_max_auto_lot_number(self):

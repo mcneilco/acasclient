@@ -1510,7 +1510,7 @@ class TestAcasclient(BaseAcasClientTest):
                          experiment["lsLabels"][0]["labelText"])
         with self.assertRaises(requests.HTTPError) as context:
             self.client.get_experiments_by_protocol_code("FAKECODE")
-        self.assertIn('404 Client Error: Not Found', str(context.exception))
+        self.assertEqual(context.exception.response.status_code, 404)
 
         # Verify project restrictions work
         # Create a restricted project 

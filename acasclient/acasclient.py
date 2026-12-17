@@ -1249,14 +1249,14 @@ class client():
         Args:
             protocol_code (str): A protocol code
 
-        Returns: Returns an array of experiments
+        Returns: Returns an array of experiments, or None if the protocol
+            code does not exist
         """
         resp = self.session.get("{}/api/experiments/protocolCodename/{}".
                                 format(self.url, protocol_code))
-        if resp.status_code == 500:
+        if resp.status_code == 404:
             return None
-        else:
-            resp.raise_for_status()
+        resp.raise_for_status()
         return resp.json()
 
     def get_experiment_by_name(self, experiment_name):

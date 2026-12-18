@@ -2656,89 +2656,33 @@ class TestAcasclient(BaseAcasClientTest):
         self.assertIn('New parent will be assigned due to different stereo category', response['summary'])
         return response
 
+    @requires_absent_basic_cmpd_reg_load
     def test_048_1_bulk_load_dependency_uses_original_file_name(self):
         """
         The purge dependency summary lists dependent files by original file
         name, not by the (possibly suffixed) on-disk file name.
         """
-        sdf_template = """
-  Ketcher 06202220212D 1   1.00000     0.00000     0
+        sd_filename = 'test_012_register_sdf.sdf'
+        first = self.basic_cmpd_reg_load()
+        self.assertIn('New compounds: 2', first['summary'])
 
-  7  6  0     0  0            999 V2000
-    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    1.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    2.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    3.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    4.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    5.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
-    6.0000    0.0000    0.0000 Br  0  0  0  0  0  0  0  0  0  0  0  0
-  1  2  1  0     0  0
-  2  3  1  0     0  0
-  3  4  1  0     0  0
-  4  5  1  0     0  0
-  5  6  1  0     0  0
-  6  7  1  0     0  0
-M  END
+        # Registering the same file again creates lots of the first file's
+        # parents. The server saves it under a suffixed on-disk name, e.g.
+        # "test_012_register_sdf (1).sdf", and keeps the original name.
+        second = self.basic_cmpd_reg_load()
+        self.assertIn('New lots of existing compounds: 2', second['summary'])
+        bulk_load_files = self.client.get_cmpdreg_bulk_load_files()
+        second_blf = [blf for blf in bulk_load_files if blf["id"] == second["id"]][0]
+        self.assertEqual(second_blf['originalFileName'], sd_filename)
+        self.assertNotEqual(second_blf['fileName'], sd_filename)
 
-$$$$
-"""
-        mappings = [
-            {
-                "dbProperty": "Lot Chemist",
-                "defaultVal": "bob",
-                "required": True,
-                "sdfProperty": None
-            },
-            {
-                "dbProperty": "Project",
-                "defaultVal": GLOBAL_PROJECT_CODE,
-                "required": True,
-                "sdfProperty": None
-            },
-            {
-                "dbProperty": "Parent Stereo Category",
-                "defaultVal": "unknown",
-                "required": True,
-                "sdfProperty": None
-            },
-        ]
-        suffix = uuid.uuid4().hex[:8]
-        file_a_name = "acas997_a_{}.sdf".format(suffix)
-        file_b_name = "acas997_b_{}.sdf".format(suffix)
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            file_a = Path(tmp_dir).joinpath(file_a_name)
-            file_b = Path(tmp_dir).joinpath(file_b_name)
-            file_a.write_text(sdf_template)
-            file_b.write_text(sdf_template)
+        results = self.client.check_cmpdreg_bulk_load_file_dependency(first['id'])
+        self.assertFalse(results['canPurge'])
+        self.assertIn(sd_filename, results['summary'])
+        self.assertNotIn(second_blf['fileName'], results['summary'])
 
-            # Register file A, which creates the parent
-            response_a = self.client.register_sdf(file_a, "bob", mappings)
-            self.assertIn('New compounds: 1', response_a['summary'])
-            file_a_id = response_a['id']
-
-            # Upload file B without registering it, so the on-disk name is taken
-            self.client.upload_files([file_b])
-            # Register file B. The server saves it under a new on-disk name
-            # and keeps the original name. Its lot depends on A's parent.
-            response_b = self.client.register_sdf(file_b, "bob", mappings)
-            self.assertIn('New lots of existing compounds: 1', response_b['summary'])
-            file_b_id = response_b['id']
-
-            try:
-                bulk_load_files = self.client.get_cmpdreg_bulk_load_files()
-                blf_b = [blf for blf in bulk_load_files if blf["id"] == file_b_id][0]
-                self.assertEqual(blf_b['originalFileName'], file_b_name)
-                self.assertNotEqual(blf_b['fileName'], blf_b['originalFileName'])
-
-                results = self.client.check_cmpdreg_bulk_load_file_dependency(file_a_id)
-                self.assertIsNotNone(results)
-                self.assertFalse(results['canPurge'])
-                self.assertIn(file_b_name, results['summary'])
-                self.assertNotIn(blf_b['fileName'], results['summary'])
-            finally:
-                # Purge the dependent file first, then the file it depends on
-                self.client.purge_cmpdreg_bulk_load_file(file_b_id)
-                self.client.purge_cmpdreg_bulk_load_file(file_a_id)
+        # Leave only the basic load behind
+        self.client.purge_cmpdreg_bulk_load_file(second['id'])
 
     @requires_absent_basic_cmpd_reg_load
     def skip_049_register_large_sdf_with_error(self):

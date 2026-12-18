@@ -2657,6 +2657,34 @@ class TestAcasclient(BaseAcasClientTest):
         return response
 
     @requires_absent_basic_cmpd_reg_load
+    def test_048_1_bulk_load_dependency_uses_original_file_name(self):
+        """
+        The purge dependency summary lists dependent files by original file
+        name, not by the (possibly suffixed) on-disk file name.
+        """
+        sd_filename = 'test_012_register_sdf.sdf'
+        first = self.basic_cmpd_reg_load()
+        self.assertIn('New compounds: 2', first['summary'])
+
+        # Registering the same file again creates lots of the first file's
+        # parents. The server saves it under a suffixed on-disk name, e.g.
+        # "test_012_register_sdf (1).sdf", and keeps the original name.
+        second = self.basic_cmpd_reg_load()
+        self.assertIn('New lots of existing compounds: 2', second['summary'])
+        bulk_load_files = self.client.get_cmpdreg_bulk_load_files()
+        second_blf = [blf for blf in bulk_load_files if blf["id"] == second["id"]][0]
+        self.assertEqual(second_blf['originalFileName'], sd_filename)
+        self.assertNotEqual(second_blf['fileName'], sd_filename)
+
+        results = self.client.check_cmpdreg_bulk_load_file_dependency(first['id'])
+        self.assertFalse(results['canPurge'])
+        self.assertIn(sd_filename, results['summary'])
+        self.assertNotIn(second_blf['fileName'], results['summary'])
+
+        # Leave only the basic load behind
+        self.client.purge_cmpdreg_bulk_load_file(second['id'])
+
+    @requires_absent_basic_cmpd_reg_load
     def skip_049_register_large_sdf_with_error(self):
         # Large request to test performance and error handling
         file = Path(__file__).resolve().parent\
